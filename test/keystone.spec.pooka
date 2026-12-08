@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module keystone_test
+
+import keystone
+import keystone/password.{PasswordError, Settings}
+import keystone/token.{TokenError}
+import pooka/list
+import pooka/string
+
+_quick() -> Settings {
+  Settings(1000)
+}
+
+test "a password checks against its own hash and nothing else" {
+  let assert Ok(stored) = password.hash_with("correct horse", _quick())
+  assert string.starts_with(stored, "$pbkdf2-sha256$1000$")
+  assert password.verify("correct horse", stored)
+  assert !password.verify("correct horsf", stored)
+  assert !password.verify("", stored)
+}
+
+test "the same password hashes differently each time" {
+  let assert Ok(one) = password.hash_with("same", _quick())
+  let assert Ok(two) = password.hash_with("same", _quick())
+  assert one != two
+  assert password.verify("same", one) && password.verify("same", two)
+}
+
+test "the default hash uses OWASP's rounds and needs no rehash" {
+  let assert Ok(stored) = password.hash("slow but right")
+  assert string.starts_with(stored, "$pbkdf2-sha256$600000$")
+  assert password.verify("slow but right", stored)
+  assert !password.needs_rehash(stored)
+}
+
+test "weaker or unknown hashes need rehashing" {
+  let assert Ok(weak) = password.hash_with("x", _quick())
+  assert password.needs_rehash(weak)
+  assert password.needs_rehash("$2b$12$bcryptlooking")
+  assert password.needs_rehash("")
+}
+
+test "empty and oversized passwords are refused" {
+  assert password.hash("") == Error(PasswordError.Empty)
+  let huge = string.repeat("a", password.max_length() + 1)
+  assert password.hash_with(huge, _quick()) == Error(PasswordError.TooLong)
+  let assert Ok(_) = password.hash_with(
+    string.repeat("a", password.max_length()),
+    _quick()
+  )
+}
+
+test "tampered or absurd stored lines never match" {
+  let assert Ok(stored) = password.hash_with("pw", _quick())
+  let assert [_, method, _, salt, derived] = string.split(stored, "$")
+  assert !password.verify("pw", "$" + method + "$1001$" + salt + "$" + derived)
+  assert !password.verify(
+    "pw",
+    "$" + method + "$999999999$" + salt + "$" + derived
+  )
+  assert !password.verify("pw", "$" + method + "$1000$!!$" + derived)
+  assert !password.verify("pw", "plain text")
+  assert !password.verify_missing("pw")
+}
+
+test "a token gives back its subject until it expires" {
+  let link = token.sign_until("secret", "reset", "user 42", "stamp", 2000)
+  assert token.peek(link) == Ok("user 42")
+  assert token.verify_at(["secret"], "reset", link, "stamp", 1999) == Ok(
+    "user 42"
+  )
+  assert token.verify_at(["secret"], "reset", link, "stamp", 2000) == Error(
+    TokenError.Expired
+  )
+}
+
+test "a token is bound to its secret, purpose and stamp" {
+  let link = token.sign_until("secret", "reset", "42", "hash-1", 2000)
+  assert token.verify_at(["other"], "reset", link, "hash-1", 1) == Error(
+    TokenError.Forged
+  )
+  assert token.verify_at(["secret"], "confirm", link, "hash-1", 1) == Error(
+    TokenError.Forged
+  )
+  // The password changed: the link is dead.
+  assert token.verify_at(["secret"], "reset", link, "hash-2", 1) == Error(
+    TokenError.Forged
+  )
+}
+
+test "an expired forgery is reported as forged" {
+  let link = token.sign_until("secret", "reset", "42", "s", 10)
+  assert token.verify_at(["other"], "reset", link, "s", 100) == Error(
+    TokenError.Forged
+  )
+}
+
+test "older secrets still verify during a rotation" {
+  let link = token.sign_until("old", "reset", "42", "s", 2000)
+  assert token.verify_at(["new", "old"], "reset", link, "s", 1) == Ok("42")
+  assert token.verify_at(["new"], "reset", link, "s", 1) == Error(
+    TokenError.Forged
+  )
+}
+
+test "changed and malformed tokens are refused" {
+  let link = token.sign_until("secret", "reset", "42", "s", 2000)
+  let assert ["v1", _, until, signature] = string.split(link, ".")
+  let other = token.sign_until("secret", "reset", "43", "s", 2000)
+  let assert ["v1", name, _, _] = string.split(other, ".")
+  assert token.verify_at(
+    ["secret"],
+    "reset",
+    "v1." + name + "." + until + "." + signature,
+    "s",
+    1
+  ) == Error(TokenError.Forged)
+  assert token.verify_at(
+    ["secret"],
+    "reset",
+    "v1." + name + ".9999." + signature,
+    "s",
+    1
+  ) == Error(TokenError.Forged)
+  list.each(
+    ["", "v1", "v2.a.1.b", "v1.a.b", "a.b.c.d.e", string.repeat("v1.", 1000)],
+    fn(bad) {
+      assert token.verify_at(["secret"], "reset", bad, "s", 1) == Error(
+        TokenError.Malformed
+      ) || token.verify_at(["secret"], "reset", bad, "s", 1) == Error(
+        TokenError.Forged
+      )
+    }
+  )
+  assert token.peek("nonsense") == Error(TokenError.Malformed)
+}
+
+test "a fresh token works now" {
+  let link = token.sign("secret", "confirm", "ada@example.com", "", 60)
+  assert token.verify(["secret"], "confirm", link, "") == Ok("ada@example.com")
+}
+
+test "secrets are random, URL-safe and fingerprinted" {
+  let one = keystone.secret(32)
+  assert one != keystone.secret(32)
+  assert string.length(one) == 43
+  assert !string.contains(one, "+") && !string.contains(one, "/") && !string.contains(
+    one,
+    "="
+  )
+  assert string.length(keystone.fingerprint(one)) == 64
+  assert keystone.equal(keystone.fingerprint(one), keystone.fingerprint(one))
+  assert !keystone.equal("abc", "abd")
+  assert !keystone.equal("abc", "abcd")
+}
+
+// Fixed values. Stored hashes and tokens already sent must keep working,
+// byte for byte, from one release to the next.
+test "hashes, tokens and fingerprints keep their published format" {
+  assert password.verify(
+    "correct horse",
+    "$pbkdf2-sha256$1000$zRjg76jLgtrk76JaJeO_IA$y-oTMCt_x6__dabt8PK_5A79CIxZTSDtzvAEppHSGDg"
+  )
+  assert !password.verify(
+    "wrong horse",
+    "$pbkdf2-sha256$1000$zRjg76jLgtrk76JaJeO_IA$y-oTMCt_x6__dabt8PK_5A79CIxZTSDtzvAEppHSGDg"
+  )
+  let made = "v1.dXNlciDDqSA0Mg.4102444800.8X_w9Jm2ekgy08KNkegkINEhH3CGnDCNkRD1sf-JnJM"
+  assert token.sign_until(
+    "server secret",
+    "reset",
+    "user é 42",
+    "stamp",
+    4102444800
+  ) == made
+  assert token.verify_at(["server secret"], "reset", made, "stamp", 1796600000) == Ok(
+    "user é 42"
+  )
+  assert keystone.fingerprint("api key é") == "98586e4218e297681b6b36316175fa90431967fdad97dd985b963f736dc41047"
+}

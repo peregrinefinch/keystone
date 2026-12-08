@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Keystone keeps the secrets of signing in: password hashes, signed
+//// links that expire, and random values for API keys and "remember me"
+//// cookies.
+////
+//// - `keystone/password` hashes and checks passwords.
+//// - `keystone/token` signs and checks expiring, single-purpose tokens.
+//// - This module makes random secrets, fingerprints them for storage,
+////   and compares secrets in constant time.
+////
+//// Keystone knows nothing about requests, sessions or databases, so any
+//// Pooka program can use it; a web framework adds the routes and the
+//// session around it.
+////
+//// ```pooka
+//// module main
+////
+//// import keystone
+////
+//// main() {
+////   // Give the person `key` once; store only its fingerprint.
+////   let key = keystone.secret(32)
+////   let stored = keystone.fingerprint(key)
+////   assert keystone.equal(keystone.fingerprint(key), stored)
+//// }
+//// ```
+
+module keystone
+
+import pooka/bit_array
+import pooka/crypto
+import pooka/encoding
+import pooka/hash
+import pooka/int
+
+/// `bytes` random bytes (between 1 and 1024) from the operating system's
+/// secure source, as URL-safe base64 text. 32 bytes is plenty for a key.
+secret(bytes: Int) -> String {
+  encoding.to_base64_url(crypto.random_bytes(int.clamp(bytes, 1, 1024)))
+}
+
+/// The SHA-256 of `text` in lowercase hex. Store this instead of a random
+/// key, and look the key up by it: a leaked table then holds no usable
+/// keys. It is no way to store a password; use `keystone/password`.
+fingerprint(text: String) -> String {
+  encoding.to_hex(hash.sha256(bit_array.from_string(text)))
+}
+
+/// Whether two secrets are the same, taking the same time wherever they
+/// differ. Strings of different lengths are simply different.
+equal(left: String, right: String) -> Bool {
+  crypto.equal(bit_array.from_string(left), bit_array.from_string(right))
+}

@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Signed, expiring tokens for links sent by email: resetting a
+//// password, confirming an address, signing in by link.
+////
+//// A token names its subject (usually a user ID) and when it expires, and
+//// is signed with HMAC-SHA256 under a server secret. Nothing needs to be
+//// stored to check it later.
+////
+//// Two things keep one token from being used for something else:
+////
+//// - **Purpose.** A token made for `"password-reset"` does not verify as
+////   an `"email-confirmation"` token, even for the same user.
+//// - **Stamp.** The signature also covers a value the application keeps
+////   for the subject and changes when the token should stop working. Use
+////   the stored password hash for reset links: once the password changes,
+////   every reset link sent before it is dead, including the one just
+////   used. The stamp is never in the token itself.
+////
+//// Checking takes two steps, because the stamp belongs to the subject:
+//// `peek` reads the subject without trusting it, the application looks up
+//// that subject's stamp, and `verify` checks everything.
+////
+//// ```pooka
+//// module main
+////
+//// import keystone/token
+////
+//// main() {
+////   let secret = "a long random server secret, from the environment"
+////   let stamp = "the user's current password hash"
+////   let link = token.sign(secret, "password-reset", "42", stamp, 3600)
+////   let assert Ok(subject) = token.peek(link)
+////   assert subject == "42"
+////   assert token.verify([secret], "password-reset", link, stamp) == Ok("42")
+//// }
+//// ```
+////
+//// `verify` takes a list of secrets, newest first, so tokens signed
+//// before a secret changed keep working until they expire.
+
+module token
+
+import keystone
+import pooka/bit_array
+import pooka/crypto
+import pooka/encoding
+import pooka/int
+import pooka/list
+import pooka/string
+import pooka/time
+
+/// Why a token was refused.
+enum TokenError {
+  /// Not a token this module made, or cut short.
+  Malformed,
+  /// The signature does not match: wrong secret, purpose or stamp, or the
+  /// token was changed.
+  Forged,
+  /// It was genuine, but its time has passed.
+  Expired
+}
+
+/// The longest token accepted, in bytes.
+max_length() -> Int {
+  2048
+}
+
+/// A token for `subject` that works for `seconds` from now.
+sign(
+  secret: String,
+  purpose: String,
+  subject: String,
+  stamp: String,
+  seconds: Int
+) -> String {
+  sign_until(secret, purpose, subject, stamp, _now() + seconds)
+}
+
+/// A token for `subject` that works until `expires`, in Unix seconds.
+sign_until(
+  secret: String,
+  purpose: String,
+  subject: String,
+  stamp: String,
+  expires: Int
+) -> String {
+  let name = _encode(subject)
+  let until = int.to_string(expires)
+  "v1." + name + "." + until + "." + _signature(
+    secret,
+    purpose,
+    name,
+    until,
+    stamp
+  )
+}
+
+/// The subject a token names, without checking anything else. Use it only
+/// to look up the stamp for `verify`.
+peek(token: String) -> Result(String, TokenError) {
+  match _parts(token) {
+    Ok(#(name, _)) -> match _decodes(name) {
+      Ok(subject) -> Ok(subject)
+      Error(_) -> Error(TokenError.Malformed)
+    }
+    Error(problem) -> Error(problem)
+  }
+}
+
+/// The subject of a token signed with one of `secrets` for `purpose` and
+/// `stamp`, if it has not expired.
+verify(
+  secrets: List(String),
+  purpose: String,
+  token: String,
+  stamp: String
+) -> Result(String, TokenError) {
+  verify_at(secrets, purpose, token, stamp, _now())
+}
+
+/// `verify` as at `now`, in Unix seconds.
+verify_at(
+  secrets: List(String),
+  purpose: String,
+  token: String,
+  stamp: String,
+  now: Int
+) -> Result(String, TokenError) {
+  match string.split(token, ".") {
+    ["v1", name, until, signature] if string.byte_size(token) <= max_length() -> {
+      let genuine = list.any(secrets, fn(secret) {
+        keystone.equal(
+          _signature(secret, purpose, name, until, stamp),
+          signature
+        )
+      })
+      match #(genuine, int.parse(until), _decodes(name)) {
+        #(False, _, _) -> Error(TokenError.Forged)
+        #(True, Ok(expires), Ok(subject)) -> match expires > now {
+          True -> Ok(subject)
+          False -> Error(TokenError.Expired)
+        }
+        _ -> Error(TokenError.Malformed)
+      }
+    }
+    _ -> Error(TokenError.Malformed)
+  }
+}
+
+_parts(token: String) -> Result(#(String, String), TokenError) {
+  match string.split(token, ".") {
+    ["v1", name, until, _] if string.byte_size(token) <= max_length() -> Ok(
+      #(name, until)
+    )
+    _ -> Error(TokenError.Malformed)
+  }
+}
+
+// The key is derived per purpose, and the stamp is signed but not sent.
+_signature(
+  secret: String,
+  purpose: String,
+  name: String,
+  until: String,
+  stamp: String
+) -> String {
+  let key = _hmac(secret, "keystone token key\n" + purpose)
+  _hmac(key, "v1\n" + name + "\n" + until + "\n" + stamp)
+}
+
+_encode(text: String) -> String {
+  encoding.to_base64_url(bit_array.from_string(text))
+}
+
+// The text a URL-safe base64 string encodes, when it is valid UTF-8.
+_decodes(text: String) -> Result(String, Nil) {
+  match encoding.from_base64_url(text) {
+    Ok(raw) -> match bit_array.to_string(raw) {
+      Ok(decoded) -> Ok(decoded)
+      Error(_) -> Error(Nil)
+    }
+    Error(_) -> Error(Nil)
+  }
+}
+
+// HMAC-SHA256 of `data` under `key`, as URL-safe base64.
+_hmac(key: String, data: String) -> String {
+  encoding.to_base64_url(
+    crypto.hmac(
+      crypto.Algorithm.Sha256,
+      bit_array.from_string(key),
+      bit_array.from_string(data)
+    )
+  )
+}
+
+// Seconds since the Unix epoch.
+_now() -> Int {
+  let assert Ok(seconds) = int.divide(time.now().milliseconds, 1000)
+  seconds
+}
